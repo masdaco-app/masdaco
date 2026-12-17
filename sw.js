@@ -1,6 +1,6 @@
 // Keeps this page's own files, so the app opens at once and without internet. A new version is fetched whole, then used at the
 // next opening (or when the person presses "update"). Company data never passes through here.
-const VERSION = '9a62119ca0457ca6';
+const VERSION = '2cc04a2b76fca66e';
 const CACHE = 'masdaco-app-' + VERSION;
 const FILES = ['./', 'index.html', 'app.css', 'config.js', 'locks.js', 'core.js', 'app.js', 'manifest.webmanifest', 'apple-touch-icon.png', 'icon-512.png', 'Vazirmatn-Regular.ttf', 'Vazirmatn-Bold.ttf'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))));

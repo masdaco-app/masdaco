@@ -471,21 +471,32 @@
       return p.nonce === asked.nonce && p.aud === CFG.clientId ? { token, email: String(p.email || '') } : { error: true };
     } catch { return { error: true }; }
   }
-  let stranger = '', anyway = false;
+  // Asking to join needs no Google sign-in: while ours is in test mode, Google turns away everybody who isn't on its list yet.
+  let joining = null, anyway = false;
   function signInScreen() {
     const kids = [el('img', { className: 'logo', src: 'icon-512.png', alt: '' }), el('h1', { className: 'center', textContent: T('مسداکو', 'MasdaCo') })];
-    if (iphone && !installed && !anyway) kids.push(el('div', { className: 'card' }, el('h2', { textContent: T('اول روی صفحه اصلی بگذارید', 'First, put it on the Home Screen') }),
+    if (iphone && !installed && !anyway && !joining) kids.push(el('div', { className: 'card' }, el('h2', { textContent: T('اول روی صفحه اصلی بگذارید', 'First, put it on the Home Screen') }),
       el('ol', {}, [['در Safari دکمه اشتراک‌گذاری (مربع با پیکان بالا) را بزنید.', 'In Safari, press the Share button (a square with an arrow).'], ['گزینه Add to Home Screen را انتخاب کنید.', 'Choose “Add to Home Screen”.'],
         ['مسداکو را از صفحه اصلی باز کنید و آنجا وارد شوید.', 'Open MasdaCo from the Home Screen and sign in there.']].map(t => el('li', { textContent: T(...t) }))),
       button(T('فعلاً همین‌جا ادامه بده', 'Continue here for now'), () => { anyway = true; draw(); }, 'quiet')));
-    else if (stranger) {
-      const name = el('input', { type: 'text', maxLength: 60 });
-      kids.push(el('div', { className: 'card' }, el('p', { textContent: T('این Gmail عضو شرکت نیست:', 'This Gmail is not a member:') }), el('p', {}, el('span', { className: 'ltr', textContent: stranger })), el('label', {}, T('نام شما', 'Your name'), name),
-        button(T('درخواست عضویت', 'Ask to join'), e => {
-          const who = name.value.trim(); if (!who) return say(T('نام خود را بنویسید.', 'Write your name.'), true);
-          press(e.currentTarget, async () => { const r = await app.requestAccess(who, stranger); if (!r.ok) throw new C.Stop(r.error); stranger = ''; notice = { text: T('فرستاده شد. بعد از تأیید مدیر وارد شوید.', 'Sent. Sign in once the manager has approved.') }; });
-        }), ' ', button(T('حساب دیگر', 'Another account'), () => { stranger = ''; notice = null; draw(); }, 'quiet')));
+    else if (joining) {
+      const name = el('input', { type: 'text', maxLength: 60, autocomplete: 'name', value: joining.name, oninput: () => { joining.name = name.value; } });
+      const mail = el('input', { type: 'email', maxLength: 254, autocomplete: 'email', dir: 'ltr', value: joining.email, oninput: () => { joining.email = mail.value; } });
+      kids.push(el('div', { className: 'card' }, el('h2', { textContent: T('درخواست عضویت', 'Ask to join') }),
+        el('p', { className: 'small', textContent: T('مالک درخواست شما را می‌بیند. بعد از اضافه شدن، با همین Gmail وارد شوید.', 'The owner sees your request. Once you are added, sign in with this Gmail.') }),
+        el('label', {}, T('نام شما', 'Your name'), name), el('label', {}, T('Gmail شما', 'Your Gmail'), mail),
+        button(T('ارسال درخواست', 'Send request'), e => {
+          const who = joining.name.trim(), email = joining.email.trim().toLowerCase();
+          if (!who) return say(T('نام خود را بنویسید.', 'Please write your name.'), true);
+          if (!/^[a-z0-9._%+-]+@(gmail|googlemail)\.com$/.test(email)) return say(T('یک نشانی Gmail بنویسید.', 'Please enter a Gmail address.'), true);
+          press(e.currentTarget, async () => {
+            const r = await app.requestAccess(who, email);
+            if (!r.ok) throw new C.Stop(r.error);
+            joining = null; notice = { text: T('فرستاده شد. مالک شما را اضافه می‌کند؛ سپس با همین Gmail وارد شوید.', 'Sent. The owner will add you; then sign in with this Gmail.') };
+          });
+        }), ' ', button(T('بازگشت', 'Back'), () => { joining = null; notice = null; draw(); }, 'quiet')));
     } else kids.push(el('div', { className: 'center' }, el('p', { textContent: T('با Gmail ثبت‌شده در شرکت وارد شوید.', 'Sign in with the Gmail the company knows.') }), button(T('ورود با گوگل', 'Sign in with Google'), google)));
+    if (!joining) kids.push(el('div', { className: 'center' }, button(T('هنوز عضو نیستید؟ درخواست دهید', 'Not a member yet? Ask to join'), () => { joining = { name: '', email: '' }; notice = null; draw(); }, 'quiet')));
     kids.push(el('div', { className: 'center' }, button(lang === 'fa' ? 'English' : 'فارسی', () => { localStorage.setItem('masdaco-lang', lang === 'fa' ? 'en' : 'fa'); draw(); }, 'quiet')));
     return { title: '', body: kids };
   }
@@ -516,7 +527,7 @@
   if (!storage) return say(T('حافظه این مرورگر باز نشد. در حالت خصوصی کار نمی‌کند.', 'This browser’s storage didn’t open. It doesn’t work in private mode.'), true);
   if (answer && answer.error) say(explain({ code: 'google' }), true);
   else if (answer) await press(null, async () => {
-    try { await app.signIn(answer.token); } catch (e) { if (e.code === 'not_invited') stranger = answer.email; throw e; }
+    try { await app.signIn(answer.token); } catch (e) { if (e.code === 'not_invited') joining = { name: '', email: answer.email }; throw e; }
   });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   round();
