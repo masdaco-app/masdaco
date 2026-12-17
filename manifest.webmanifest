@@ -1,0 +1,2 @@
+{ "name": "MasdaCo", "short_name": "MasdaCo", "start_url": "./", "scope": "./", "display": "standalone", "lang": "fa", "dir": "rtl", "background_color": "#ecedf1", "theme_color": "#2f3238",
+  "icons": [ { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" } ] }
