@@ -10,7 +10,11 @@ const Core = (function () {
   const FATAL_CALL = ['revoked', 'wrong_device', 'bad_signature'];
   const FATAL_REFRESH = ['bad_token', 'refresh_reused', 'expired', 'revoked', 'wrong_device', 'bad_request'];
   const NO_NEWS = ['sync', 'signOut', 'downloadFile', 'downloadVoice'];
-  const RANK = { Owner: 3, FullAdmin: 2, ProjectAdmin: 1, Member: 0 };
+  const RANK = { Owner: 4, FullAdmin: 3, ProjectAdmin: 2, SiteManager: 1, Member: 0 };
+  /** A role's rank as the server has it; a role this page doesn't know counts as a Member. */
+  const rank = role => Object.prototype.hasOwnProperty.call(RANK, role) ? RANK[role] : 0;
+  /** Project admins and up: contacts and papers. */
+  const isAdmin = role => rank(role) >= RANK.ProjectAdmin;
   const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
   const yes = v => v === true || /^true$/i.test(String(v)); // the sheets sometimes answer "TRUE"
@@ -29,6 +33,47 @@ const Core = (function () {
   const weekday = day => (new Date(day * DAY).getUTCDay() + 1) % 7;
   const monthStart = day => day - jalali(day).d + 1;
   function monthGrid(day) { const first = monthStart(day), from = first - weekday(first), m = jalali(first).m; return Array.from({ length: 42 }, (_, i) => ({ day: from + i, inMonth: jalali(from + i).m === m })); }
+
+  // Which app is asking: the server lets only the newest Windows and Android builds work, never holding this one (it refreshes itself).
+  const APP = { platform: 'Web', build: 1 };
+
+  // ---------- words: the server's text cleaning (Check.text), for words the server only ever saw locked ----------
+  const HARMFUL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\ufeff\ufff9-\ufffb\ufffe\uffff]/g;
+  // Halves of broken emoji, found without a look back (older iPhones can't read one): whole pairs stay, lone halves go.
+  const halves = t => t.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, m => m.length === 2 ? m : '');
+  const MAX = { message: 2000, note: 4000 };
+  const lines = t => String(t || '').replace(/\r\n?|[\u2028\u2029]/g, '\n');
+  /** As the server keeps text: one kind of line end, nothing that shows nothing but does harm, no spaces at the ends. */
+  const clean = t => halves(lines(t)).replace(HARMFUL, '').trim(); // halves first, so a removed control character never joins two halves
+  /** Opened words: cleaned, then cut to the server's cap, never in the middle of an emoji (shared/vectors/unlocked-text.json). */
+  function received(t, max) {
+    let s = clean(t);
+    if (s.length <= max) return s;
+    s = s.slice(0, max);
+    if (/[\ud800-\udbff]$/.test(s)) s = s.slice(0, -1);
+    return s.trimEnd();
+  }
+
+  /** Blob addresses the page made. One for a screen goes when the screen goes, and so does a picture or video kept by
+   *  message (opening it again fetches it again); a voice message stays until sign-out. */
+  function blobUrls(make, free) {
+    let screen = new Set();
+    const byId = new Map();
+    const made = (blob, short) => { const u = make(blob); if (short) screen.add(u); return u; };
+    const leave = () => { for (const [id, u] of byId) if (screen.has(u)) byId.delete(id); screen.forEach(free); screen = new Set(); };
+    return {
+      forScreen: blob => made(blob, true),
+      keep: (id, blob, short) => {
+        const old = byId.get(id), u = made(blob, short);
+        byId.set(id, u);
+        if (old) { screen.delete(old); free(old); }
+        return u;
+      },
+      get: id => byId.get(id),
+      leave,
+      clear: () => { leave(); byId.forEach(free); byId.clear(); },
+    };
+  }
 
   class Stop extends Error { constructor(code) { super(code); this.code = code; } }
 
@@ -58,7 +103,7 @@ const Core = (function () {
 
     async function post(action, payload, sync) {
       const before = Date.now();
-      const r = await send({ action, deviceId, token: session && !['signIn', 'refresh', 'requestAccess'].includes(action) ? session.accessToken : null, payload, ...(sync ? { sync } : {}) });
+      const r = await send({ action, deviceId, token: session && !['signIn', 'refresh', 'requestAccess'].includes(action) ? session.accessToken : null, payload, app: APP, ...(sync ? { sync } : {}) });
       if (!r || typeof r !== 'object' || typeof r.ok !== 'boolean' || !r.serverTimeUtc) throw new Stop('offline');
       const server = Date.parse(r.serverTimeUtc);
       if (server) offset = server - (before + Date.now()) / 2;
@@ -207,7 +252,7 @@ const Core = (function () {
       const m = /^enc1:(\d+):/.exec(text || '');
       if (!m) return { text: text || '', plain: true };
       const key = ring && ring.keys[Number(m[1])];
-      if (key) try { return { text: await locks.unlockText(key.aes, place, writer, text), plain: false }; } catch { /* changed or moved on the way */ }
+      if (key) try { return { text: received(await locks.unlockText(key.aes, place, writer, text), place === 'note' ? MAX.note : MAX.message), plain: false }; } catch { /* changed or moved on the way */ }
       return { text: '🔒', locked: true, plain: false };
     }
     async function openWords() {
@@ -221,6 +266,7 @@ const Core = (function () {
     /** What may be sent for these words. Once this phone holds a company key it never sends readable text again, whatever the server says. */
     async function write(place, text) {
       const state = lockState();
+      text = clean(text); // the server can't clean what it can't read
       if (state === 'off') return text;
       if (state === 'waiting') throw new Stop('waiting');
       const n = newestHere();
@@ -248,6 +294,12 @@ const Core = (function () {
       const d = await call('downloadVoice', { messageId: m.id }), box = locks.bytes(d.dataBase64), key = ring && ring.keys[locks.voiceEpoch(box)];
       if (!key) throw new Stop('waiting');
       return locks.unlockVoice(key.aes, m.channel, m.authorId, box);
+    }
+    async function openMedia(m) {
+      if (m.media !== 'photo' && m.media !== 'video') throw new Stop('damaged');
+      const d = await call('downloadVoice', { messageId: m.id }), box = locks.bytes(d.dataBase64), key = ring && ring.keys[locks.voiceEpoch(box)];
+      if (!key) throw new Stop('waiting');
+      return locks.unlockMedia(key.aes, m.channel, m.authorId, m.media, box);
     }
     async function openFile(f) {
       const d = await call('downloadFile', { fileId: f.id }), b = locks.bytes(d.dataBase64);
@@ -298,14 +350,14 @@ const Core = (function () {
     const callLink = m => m.call && !m.callEnded && !yes(m.deleted) && /^https:\/\/meet\.google\.com\/[a-z]{3}-[a-z]{4}-[a-z]{3}$/.test(m.callUrl || '') ? m.callUrl : null;
     const notes = () => all('Notes').filter(n => !yes(n.removed) && n.memberId === me().id).sort((a, b) => time(b.updatedAt) - time(a.updatedAt));
     const papers = projectId => all('Files').filter(f => f.projectId === projectId && !yes(f.hidden)).sort((a, b) => time(b.createdAt) - time(a.createdAt));
-    const mayAddPaper = projectId => RANK[me().role] >= 2 || (me().role === 'ProjectAdmin' && onProject(projectId, me().id));
+    const mayAddPaper = projectId => rank(me().role) >= RANK.FullAdmin || (me().role === 'ProjectAdmin' && onProject(projectId, me().id));
     const contacts = () => all('Contacts').filter(c => !yes(c.archived)).sort((a, b) => a.name.localeCompare(b.name, 'fa'));
     const activities = contactId => all('Activities').filter(a => a.contactId === contactId).sort((a, b) => time(b.at) - time(a.at));
     /** Newest message number per thread, for the "new" marks. */
     const newestIn = channel => all('Messages').reduce((n, m) => m.channel === channel && m.authorId !== me().id && !yes(m.deleted) ? Math.max(n, num(m.ver)) : n, 0);
 
     return {
-      start, signIn, requestAccess, signOut, sync, call, message, editMessage, saveNote, sendVoice, openVoice, openFile, uploadPhoto, uuid,
+      start, signIn, requestAccess, signOut, sync, call, message, editMessage, saveNote, sendVoice, openVoice, openMedia, openFile, uploadPhoto, uuid,
       me, person, projects, people, peopleOn, onProject, tasks, color, nextStep, messages, cameOpen, direct, mayChange, mayDelete, callLink, notes, papers, mayAddPaper, contacts, activities, newestIn, textOf,
       project: id => rows.Projects.get(id), message1: id => rows.Messages.get(id), contact: id => rows.Contacts.get(id), now, lockState, myCode: () => ring ? locks.deviceCode(ring.publicKey) : Promise.resolve(''),
       get alarm() { return alarm; }, get synced() { return sinceVer > 0; }, get deviceId() { return deviceId; },
@@ -325,6 +377,41 @@ const Core = (function () {
     };
   }
 
-  return { create, memoryDb, Stop, KINDS, RANK, yes, num, time, tehran, jalali, weekday, monthStart, monthGrid, DAY };
+  // ---------- the projects board (docs/pmo-design.md, Part 1); the same rule as ProjectHealth.cs, same cases ----------
+  const TEHRAN_MS = 3.5 * 3600000;
+  /** A Tehran day as "yyyy-mm-dd". */
+  const tehranDay = ms => new Date(ms + TEHRAN_MS).toISOString().slice(0, 10);
+  /** Working days (not Friday) with no site report, from the day after the last one (or the start day) up to yesterday. */
+  function missingReports({ now, start, hasSite, lastReportDay }) {
+    if (!hasSite || !start || now < start) return 0;
+    const today = tehranDay(now);
+    let d = lastReportDay ? Date.parse(lastReportDay + 'T00:00:00Z') + DAY : Date.parse(tehranDay(start) + 'T00:00:00Z'), n = 0;
+    for (; new Date(d).toISOString().slice(0, 10) < today; d += DAY) if (new Date(d).getUTCDay() !== 5) n++;
+    return n;
+  }
+  /** { light: green|amber|red, reasons: worst first }. Times in ms; start and end may be null. */
+  function health(h) {
+    const reasons = [], late7 = h.overdueDays.some(d => d > 7);
+    if (h.end && h.now >= h.end && h.percent < 100) reasons.push('past_end');
+    const behind = h.start && h.end && h.end > h.start ? Math.min(100, Math.max(0, (h.now - h.start) / (h.end - h.start) * 100)) - h.percent : 0;
+    if (behind > 20) reasons.push('behind_20');
+    if (late7) reasons.push('task_late_7');
+    if (behind > 10 && behind <= 20) reasons.push('behind_10');
+    if (h.overdueDays.length && !late7) reasons.push('task_late');
+    if (missingReports(h) >= 2) reasons.push('no_report');
+    const light = reasons.some(r => ['past_end', 'behind_20', 'task_late_7'].includes(r)) ? 'red' : reasons.length ? 'amber' : 'green';
+    return { light, reasons };
+  }
+
+  // ---------- "Sites today" and the safety alert (docs/pmo-design.md, Part 7); the same rule as SiteToday.cs, same cases ----------
+  /** { state: missing|in|stopped, risk, alert }. Stopped and alert from 4 hours in all; a safety problem alerts too. */
+  function siteTile(i) {
+    const risk = String(i.tomorrowRisk || '').split(',').some(f => f.trim().length > 0);
+    if (!i.hasReport) return { state: 'missing', risk, alert: false };
+    const stopped = (Number(i.stopHoursWeather) || 0) + (Number(i.stopHoursOther) || 0) >= 4;
+    return { state: stopped ? 'stopped' : 'in', risk, alert: stopped || (i.problemKinds || []).includes('safety') };
+  }
+
+  return { create, memoryDb, clean, received, blobUrls, Stop, KINDS, RANK, rank, isAdmin, yes, num, time, tehran, jalali, weekday, monthStart, monthGrid, DAY, health, tehranDay, siteTile };
 })();
 if (typeof module !== 'undefined') module.exports = Core;

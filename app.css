@@ -51,7 +51,7 @@ label { display: block; margin-top: 12px; }
 .day { text-align: center; font-size: 13px; color: var(--soft); margin: 12px 0 8px; }
 .write { display: flex; gap: 8px; align-items: flex-end; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: var(--card); border-top: 1px solid var(--line); }
 .write textarea { margin: 0; flex: 1; min-height: 44px; max-height: 130px; resize: none; } .write button { margin: 0; padding: 9px 13px; }
-img.full, video { display: block; max-width: 100%; border-radius: 10px; margin-top: 10px; } audio { max-width: 100%; margin-top: 6px; }
+img.full, img.media, video { display: block; max-width: 100%; border-radius: 10px; margin-top: 10px; } audio { max-width: 100%; margin-top: 6px; }
 .ltr { direction: ltr; unicode-bidi: isolate; display: inline-block; }
 .center { text-align: center; } .logo { width: 92px; height: 92px; border-radius: 22px; margin: 34px auto 10px; display: block; }
 ol { padding-inline-start: 22px; margin: 8px 0; }

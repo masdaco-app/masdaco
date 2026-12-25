@@ -67,6 +67,11 @@ const Locks = (function () {
     return box.length > 8 && String.fromCharCode(...box.subarray(0, 4)) === 'MCV1' ? new DataView(box.buffer, box.byteOffset).getInt32(4) : 0;
   }
   const unlockVoice = (key, place, writer, box) => unlock(key, box.subarray(8), about('voice', voiceEpoch(box), place, writer));
+  // ---- a picture or video (2026-12-22): the same box, locked as 'photo' or 'video' so one can't pass for another ----
+  async function unlockMedia(key, place, writer, kind, box) {
+    if (kind !== 'photo' && kind !== 'video') throw new Error('kind');
+    return unlock(key, box.subarray(8), about(kind, voiceEpoch(box), place, writer));
+  }
 
   // ---- the Owner's phrase ----
   function normal(phrase) {
@@ -74,12 +79,20 @@ const Locks = (function () {
       .replace(/[\u06f0-\u06f9]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x06f0 + 48)).replace(/[\u0660-\u0669]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x0660 + 48))
       .replace(/\s+/g, ' ').trim();
   }
-  async function openVault(phrase, v) {
-    if (v.iterations < 600000 || v.iterations > 10000000) throw new Error('refused');
-    const k = await S.importKey('raw', utf8(normal(phrase)), 'PBKDF2', false, ['deriveKey']);
+  /** The form since 2026-12-24 (Locks.Joined): no spaces at all, so "می روم", "می‌روم" and "میروم" are the same phrase. */
+  const joined = phrase => normal(phrase).replace(/ /g, '');
+  async function openWith(text, v) {
+    const k = await S.importKey('raw', utf8(text), 'PBKDF2', false, ['deriveKey']);
     const key = await S.deriveKey({ name: 'PBKDF2', hash: 'SHA-512', salt: bytes(v.salt), iterations: v.iterations }, k, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
     return b64(await unlock(key, bytes(v.sealed), 'MasdaCo vault|' + v.publicKey));
   }
-  return { aes, lock, unlock, lockText, unlockText, privateKey, openKey, openVault, normal, bytes, b64, hex, newPair, holdKey, nextKeyProof, deviceCode, lockVoice, voiceEpoch, unlockVoice };
+  /** The new form first, then the old one (spaces kept) for a vault locked before, so nobody is locked out. */
+  async function openVault(phrase, v) {
+    if (v.iterations < 600000 || v.iterations > 10000000) throw new Error('refused');
+    try { return await openWith(joined(phrase), v); }
+    catch (e) { if (joined(phrase) === normal(phrase)) throw e; }
+    return openWith(normal(phrase), v);
+  }
+  return { aes, lock, unlock, lockText, unlockText, privateKey, openKey, openVault, normal, joined, bytes, b64, hex, newPair, holdKey, nextKeyProof, deviceCode, lockVoice, voiceEpoch, unlockVoice, unlockMedia };
 })();
 if (typeof module !== 'undefined') module.exports = Locks;

@@ -182,7 +182,7 @@
   }
   function tabs(now) {
     const names = { calendar: ['تقویم', 'Calendar'], tasks: ['کارهای من', 'My tasks'], chat: ['پیام‌ها', 'Messages'], people: ['طرف‌حساب‌ها', 'Contacts'], more: ['بیشتر', 'More'] };
-    return el('nav', { className: 'tabs' }, TABS.filter(t => t !== 'people' || C.RANK[app.me().role] > 0).map(t =>
+    return el('nav', { className: 'tabs' }, TABS.filter(t => t !== 'people' || C.isAdmin(app.me().role)).map(t =>
       el('button', { type: 'button', onclick: () => tab(t), 'aria-current': t === now ? 'page' : null }, icon(t), T(...names[t]),
         t === 'chat' && threads().some(isNew) ? el('span', { className: 'dot', role: 'img', 'aria-label': T('پیام تازه', 'New message') }) : null)));
   }
@@ -355,12 +355,12 @@
     if (C.yes(m.deleted)) return T('پیام پاک شد', 'Message deleted');
     if (m.call) return T('تماس', 'Call');
     if (C.num(m.voice)) return T('پیام صوتی', 'Voice message');
+    if (m.media === 'photo') return T('عکس', 'Picture');
+    if (m.media === 'video') return T('فیلم', 'Video');
     const w = app.textOf(m);
     return w.locked ? T('🔒 پیام رمزگذاری‌شده', '🔒 Encrypted message') : w.text.slice(0, 90);
   }
-  const sounds = new Map();
-  let urls = [];
-  const keepUrl = blob => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
+  const blobs = C.blobUrls(b => URL.createObjectURL(b), u => URL.revokeObjectURL(u)), keepUrl = blobs.forScreen;
   function bubble(m) {
     const mine = m.authorId === myId(), gone = C.yes(m.deleted), w = app.textOf(m), link = app.callLink(m), secs = C.num(m.voice), box = el('div', { className: 'msg' + (mine ? ' mine' : '') });
     const add = (...kids) => box.append(...kids.filter(Boolean));
@@ -369,11 +369,20 @@
     else if (m.call) add(el('p', { textContent: link ? T('تماس در جریان است', 'A call is running') : T('تماس پایان یافت', 'The call has ended') }),
       link && el('a', { className: 'go', href: link, target: '_blank', rel: 'noopener noreferrer', textContent: T('پیوستن', 'Join') }),
       link && (mine || app.me().role === 'Owner') && button(T('پایان تماس', 'End the call'), e => press(e.currentTarget, () => app.call('endCall', { messageId: m.id })), 'quiet red'));
-    else if (secs) add(el('p', { textContent: `🎤 ${digits(secs)} ${T('ثانیه', 'seconds')}` }), sounds.has(m.id) ? el('audio', { controls: true, src: sounds.get(m.id) })
-      : button(T('گرفتن صدا', 'Fetch the sound'), e => press(e.currentTarget, async () => { const b = await app.openVoice(m); sounds.set(m.id, URL.createObjectURL(new Blob([b], { type: 'audio/mp4' }))); }), 'quiet'));
+    else if (secs) add(el('p', { textContent: `🎤 ${digits(secs)} ${T('ثانیه', 'seconds')}` }), blobs.get(m.id) ? el('audio', { controls: true, src: blobs.get(m.id) })
+      : button(T('گرفتن صدا', 'Fetch the sound'), e => press(e.currentTarget, async () => { const b = await app.openVoice(m); blobs.keep(m.id, new Blob([b], { type: 'audio/mp4' })); }), 'quiet'));
+    else if (m.media === 'photo' || m.media === 'video') {
+      const video = m.media === 'video', shown = blobs.get(m.id);
+      add(el('p', { textContent: video ? T('🎬 فیلم', '🎬 Video') : T('🖼 عکس', '🖼 Picture') }), shown
+        ? (video ? el('video', { controls: true, playsInline: true, src: shown, className: 'media' }) : el('img', { src: shown, alt: T('عکس', 'Picture'), className: 'media' }))
+        : button(video ? T('دیدن فیلم', 'Play the video') : T('دیدن عکس', 'See the picture'), e => press(e.currentTarget, async () => {
+          const b = await app.openMedia(m);
+          blobs.keep(m.id, new Blob([b], { type: video ? 'video/mp4' : 'image/jpeg' }), true); // goes with this screen
+        }), 'quiet'));
+    }
     else add(el('p', { textContent: w.locked ? T('🔒 این گوشی هنوز نمی‌تواند این پیام را باز کند.', '🔒 This phone can’t open this message yet.') : w.text }));
     const line = el('div', { className: 'row small' }, clock(C.tehran(C.time(m.createdAt))), m.editedAt && !gone ? T('ویرایش‌شده', 'edited') : null, app.cameOpen(m) ? T('رمزگذاری نشده', 'not encrypted') : null);
-    if (!gone && !m.call && !secs && !w.locked && app.mayChange(m)) line.append(button(T('ویرایش', 'Edit'), () => { editing = m; fill(w.text); }, 'more'));
+    if (!gone && !m.call && !secs && !m.media && !w.locked && app.mayChange(m)) line.append(button(T('ویرایش', 'Edit'), () => { editing = m; fill(w.text); }, 'more'));
     if (app.mayDelete(m)) line.append(button(T('پاک کردن', 'Delete'), e => { if (confirm(T('این پیام برای همه پاک شود؟', 'Delete this message for everyone?'))) press(e.currentTarget, () => app.call('deleteMessage', { messageId: m.id })); }, 'more'));
     add(line);
     return box;
@@ -423,7 +432,7 @@
       rec.start(1000); mic.textContent = '■';
     } catch { recorder = null; if (stream) stream.getTracks().forEach(t => t.stop()); say(explain({ code: 'mic' }), true); }
   }
-  function stopAll() { if (recorder) recorder.cancel(); editing = null; urls.forEach(u => URL.revokeObjectURL(u)); urls = []; }
+  function stopAll() { if (recorder) recorder.cancel(); editing = null; blobs.leave(); }
 
   // ---------- photos: made smaller here, which also removes the place and time hidden in them ----------
   function photoPick(projectId) {
@@ -483,7 +492,7 @@
       const name = el('input', { type: 'text', maxLength: 60, autocomplete: 'name', value: joining.name, oninput: () => { joining.name = name.value; } });
       const mail = el('input', { type: 'email', maxLength: 254, autocomplete: 'email', dir: 'ltr', value: joining.email, oninput: () => { joining.email = mail.value; } });
       kids.push(el('div', { className: 'card' }, el('h2', { textContent: T('درخواست عضویت', 'Ask to join') }),
-        el('p', { className: 'small', textContent: T('مالک درخواست شما را می‌بیند. بعد از اضافه شدن، با همین Gmail وارد شوید.', 'The owner sees your request. Once you are added, sign in with this Gmail.') }),
+        el('p', { className: 'small', textContent: T('یک مدیر درخواست شما را می‌بیند. بعد از اضافه شدن، با همین Gmail وارد شوید.', 'A manager sees your request. Once you are added, sign in with this Gmail.') }),
         el('label', {}, T('نام شما', 'Your name'), name), el('label', {}, T('Gmail شما', 'Your Gmail'), mail),
         button(T('ارسال درخواست', 'Send request'), e => {
           const who = joining.name.trim(), email = joining.email.trim().toLowerCase();
@@ -492,7 +501,7 @@
           press(e.currentTarget, async () => {
             const r = await app.requestAccess(who, email);
             if (!r.ok) throw new C.Stop(r.error);
-            joining = null; notice = { text: T('فرستاده شد. مالک شما را اضافه می‌کند؛ سپس با همین Gmail وارد شوید.', 'Sent. The owner will add you; then sign in with this Gmail.') };
+            joining = null; notice = { text: T('فرستاده شد. یک مدیر شما را اضافه می‌کند؛ سپس با همین Gmail وارد شوید.', 'Sent. A manager will add you; then sign in with this Gmail.') };
           });
         }), ' ', button(T('بازگشت', 'Back'), () => { joining = null; notice = null; draw(); }, 'quiet')));
     } else kids.push(el('div', { className: 'center' }, el('p', { textContent: T('با Gmail ثبت‌شده در شرکت وارد شوید.', 'Sign in with the Gmail the company knows.') }), button(T('ورود با گوگل', 'Sign in with Google'), google)));
@@ -512,7 +521,7 @@
   app.onChange(() => draw());
   app.onOut(reason => {
     stopAll(); stack = [{ name: 'calendar' }]; selected = null; offline = false; seen.clear(); drafts.clear();
-    sounds.forEach(u => URL.revokeObjectURL(u)); sounds.clear(); localStorage.removeItem('masdaco-read');
+    blobs.clear(); localStorage.removeItem('masdaco-read');
     if (reason) notice = { text: T('دسترسی این گوشی پایان یافت. اگر عضو هستید، دوباره وارد شوید.', 'This phone’s access has ended. If you are a member, sign in again.'), bad: true };
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) round(); });

@@ -1,1 +1,1 @@
-window.MASDACO = {"version":"2026.1217.2","serverUrl":"https://script.google.com/macros/s/AKfycbyunq7YTbogMU9cVHB-pANbnYocYQwRdFGBfVS4g5zdipd70yWXTxxIR7jeKc8_GNqMLQ/exec","clientId":"510773188255-cfkh8n24rob8kp6kutsb42vihq1oklg3.apps.googleusercontent.com"};
+window.MASDACO = {"version":"2026.1225.1","serverUrl":"https://script.google.com/macros/s/AKfycbyunq7YTbogMU9cVHB-pANbnYocYQwRdFGBfVS4g5zdipd70yWXTxxIR7jeKc8_GNqMLQ/exec","clientId":"510773188255-cfkh8n24rob8kp6kutsb42vihq1oklg3.apps.googleusercontent.com"};
