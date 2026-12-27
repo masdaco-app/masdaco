@@ -6,9 +6,14 @@
   const iphone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 
   // ---------- what the phone keeps ----------
+  // Version 2 adds the meeting recordings: their records ('meet') and their sound and picture chunks and files ('meetblobs').
   const opened = new Promise((ok, no) => {
-    const o = indexedDB.open('masdaco-app', 1);
-    o.onupgradeneeded = () => { o.result.createObjectStore('kv'); o.result.createObjectStore('rows'); };
+    const o = indexedDB.open('masdaco-app', 2);
+    o.onupgradeneeded = e => {
+      const d = o.result;
+      if (e.oldVersion < 1) { d.createObjectStore('kv'); d.createObjectStore('rows'); }
+      if (e.oldVersion < 2) { d.createObjectStore('meet'); d.createObjectStore('meetblobs'); }
+    };
     o.onsuccess = () => ok(o.result); o.onerror = () => no(o.error);
   });
   opened.catch(() => {}); // said in words at the start, below
@@ -26,15 +31,26 @@
       puts.forEach(([table, row]) => r.put({ table, row }, table + '/' + row.id));
       Object.entries(values).forEach(([key, v]) => k.put(v, key));
     }),
-    wipe: keep => tx(['kv', 'rows'], 'readwrite', t => {
-      t.objectStore('rows').clear();
+    wipe: keep => tx(['kv', 'rows', 'meet', 'meetblobs'], 'readwrite', t => {
+      t.objectStore('rows').clear(); t.objectStore('meet').clear(); t.objectStore('meetblobs').clear();
       const k = t.objectStore('kv'), all = k.getAllKeys();
       all.onsuccess = () => all.result.forEach(x => keep.includes(x) || k.delete(x));
     }),
+    // A meeting recording (web/app/meet.js): the record by its id, the chunks and files by "<id>/...".
+    meet: {
+      get: id => tx('meet', 'readonly', t => t.objectStore('meet').get(id)),
+      all: () => tx('meet', 'readonly', t => t.objectStore('meet').getAll()),
+      put: r => tx('meet', 'readwrite', t => { t.objectStore('meet').put(r, r.id); }),
+      del: id => tx('meet', 'readwrite', t => { t.objectStore('meet').delete(id); }),
+      blob: k => tx('meetblobs', 'readonly', t => t.objectStore('meetblobs').get(k)),
+      putBlob: (k, b) => tx('meetblobs', 'readwrite', t => { t.objectStore('meetblobs').put(b, k); }),
+      delBlob: k => tx('meetblobs', 'readwrite', t => { t.objectStore('meetblobs').delete(k); }),
+      blobKeys: (prefix = '') => tx('meetblobs', 'readonly', t => t.objectStore('meetblobs').getAllKeys(prefix ? IDBKeyRange.bound(prefix, prefix + '\uffff') : undefined)),
+    },
   };
   // Plain text, so the browser doesn't first ask for a permission Google can't answer.
   async function send(env) {
-    const stop = new AbortController(), big = ['uploadPaper', 'downloadFile', 'postVoice', 'downloadVoice'].includes(env.action);
+    const stop = new AbortController(), big = ['uploadPaper', 'downloadFile', 'postVoice', 'downloadVoice', 'downloadSiteMedia', 'putSiteMediaPiece', 'startMeetingMedia'].includes(env.action);
     const timer = setTimeout(() => stop.abort(), big ? 300000 : 45000);
     try {
       const r = await fetch(CFG.serverUrl, { method: 'POST', body: JSON.stringify(env), headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -84,8 +100,150 @@
     damaged: ['فایل سالم نرسید. دوباره امتحان کنید.', 'The file arrived damaged. Try again.'],
     google: ['ورود گوگل کامل نشد. دوباره امتحان کنید.', 'The Google sign-in didn’t finish. Try again.'],
     wrong_audience: ['سرور هنوز برای آیفون آماده نشده است. به مدیر خبر دهید.', 'The server isn’t ready for iPhones yet. Tell the manager.'],
+    // work breakdown refusals (docs/wbs-design.md 4.7 and 12), the same words as the apps
+    children_not_done: ['هنوز همه‌ی بخش‌های این کار انجام نشده.', 'Not every part of this item is done yet.'],
+    parent_done: ['کارِ بالایی تیک خورده؛ اول باید دوباره باز شود.', 'The item above is ticked. It must be reopened first.'],
+    would_loop: ['یک کار را نمی‌شود زیرِ خودش یا بخش‌های خودش برد.', "An item can't go under itself or its own parts."],
+    too_deep: ['بیش از ۱۰ سطح نمی‌شود.', 'No more than 10 levels.'],
+    too_many_items: ['این پروژه به سقف ۳۰۰۰ کار رسیده.', 'This project has reached 3,000 items.'],
+    branch_has_others: ['در این شاخه کاری هست که اجازه‌ی تغییرش را ندارید.', 'This branch holds work you may not change.'],
+    branch_too_big: ['این شاخه بزرگ است؛ تکه‌تکه انجامش دهید.', 'This branch is too big. Do it in smaller parts.'],
   };
-  const explain = e => T(...(e && Object.hasOwn(ERRORS, e.code) ? ERRORS[e.code] : ['نشد. دوباره امتحان کنید.', 'That didn’t work. Try again.']));
+  // the work breakdown's words (docs/wbs-design.md 10.5 and 12): the same as the apps' tree.* texts in Loc.cs
+  const TREE = {
+    title: ['ساختار کار', 'Work breakdown'],
+    button: ['ساختار کار', 'Breakdown'],
+    show_in: ['نمایش در ساختار کار', 'Show in breakdown'],
+    parts: ['{0} از {1} بخش', '{0} of {1} parts'],
+    parts_done: ['{0} از {1} بخش انجام شده', '{0} of {1} parts done'],
+    ready: ['آماده‌ی تیک', 'Ready to tick'],
+    nobody: ['کسی روی این کار نیست', 'Nobody on this item'],
+    locked: ['اول بخش‌های زیرِ آن را تیک بزنید.', 'Tick the parts under it first.'],
+    expand_all: ['باز کردن همه', 'Expand all'],
+    collapse_all: ['بستن همه', 'Collapse all'],
+    empty: ['این پروژه هنوز کاری ندارد.', 'This project has no items yet.'],
+    past_parent: ['مهلتش بعد از مهلتِ کارِ بالایی است.', 'Its deadline is after the deadline of the item above.'],
+  };
+  /** One of those words with {0}, {1} filled in, numbers in the language's digits. */
+  const fillIn = (pair, ...args) => args.reduce((s, a, i) => s.split('{' + i + '}').join(digits(a)), T(...pair));
+  /** What a tick mark says to VoiceOver. */
+  const MARKS = { full: ['تیک خورده', 'Ticked'], half: ['بخشی انجام شده', 'Partly done'], empty: ['تیک نخورده', 'Not ticked'],
+    locked: ['منتظر بخش‌هایش', 'Waiting for its parts'] };
+  // Meetings (docs/meetings-design.md section 7 and the owner's iPhone answer): the apps' words (Loc.cs) where they say the same,
+  // and the page's own as web.meet.* (also in docs/translations, for the owner to correct).
+  const MEET = {
+    "meet.tab": ["جلسه‌ها", "Meetings"],
+    "meet.record": ["ضبط جلسه", "Record a meeting"],
+    "meet.on_device": ["روی این دستگاه", "On this device"],
+    "meet.list": ["جلسه‌های پروژه‌های من", "My projects' meetings"],
+    "meet.none": ["هنوز جلسه‌ای نیست.", "No meetings yet."],
+    "meet.none_hint": ["با «ضبط جلسه» یک جلسه ضبط کنید؛ بعد برای پروژه‌اش فرستاده می‌شود.", "Record one with Record a meeting; it then goes to its project."],
+    "meet.none_hint_view": ["جلسه‌هایی که در پروژه‌های شما ضبط می‌شوند اینجا می‌آیند.", "Meetings recorded in your projects come here."],
+    "meet.state.recording": ["در حال ضبط", "Recording"],
+    "meet.state.paused": ["مکث شده", "Paused"],
+    "meet.state.stopped": ["هنوز ذخیره نشده؛ بزنید تا ذخیره شود", "Not saved yet; tap to save"],
+    "meet.state.sending": ["در انتظار فرستادن · {0}٪", "Waiting to send · {0}%"],
+    "meet.chip.no_sound": ["صدای جلسه هنوز در راه است", "Its sound is still on its way"],
+    "meet.chip.waiting": ["در انتظار متن", "Waiting for a transcript"],
+    "meet.chip.ready": ["متن آماده است", "Transcript ready"],
+    "meet.someone": ["یک همکار", "a colleague"],
+    "meet.chip.approved": ["تأییدشده", "Approved"],
+    "meet.default_title": ["جلسهٔ {0}", "Meeting of {0}"],
+    "meet.start": ["شروع ضبط", "Start recording"],
+    "meet.new_topic": ["موضوع تازه", "New topic"],
+    "meet.topic_title": ["عنوان موضوع (حالا یا بعداً)", "Topic title (now or later)"],
+    "meet.stop": ["پایان ضبط", "Stop"],
+    "meet.tell_room": ["پیش از شروع، به حاضران بگویید که جلسه ضبط می‌شود.", "Before you start, tell the people in the room that the meeting is being recorded."],
+    "meet.tell_room_ok": ["گفتم", "I've told them"],
+    "meet.marks": ["موضوع‌ها", "Topics"],
+    "meet.untitled": ["بی‌عنوان", "Untitled"],
+    "meet.save_title": ["ذخیرهٔ جلسه", "Save meeting"],
+    "meet.title_label": ["عنوان", "Title"],
+    "meet.project": ["پروژه", "Project"],
+    "meet.people": ["حاضران", "People present"],
+    "meet.guests": ["مهمان‌ها (هر نام در یک خط)", "Guests (one name a line)"],
+    "meet.share": ["فرستادن برای پروژه", "Share with the project"],
+    "meet.not_now": ["فعلاً نه", "Not now"],
+    "meet.not_now_hint": ["«فعلاً نه» ضبط را فقط روی این دستگاه نگه می‌دارد.", "Not now keeps the recording on this device only."],
+    "meet.preparing": ["فایل‌های جلسه آماده می‌شوند…", "Getting the meeting's files ready…"],
+    "meet.saved": ["جلسه ذخیره شد و فرستاده می‌شود.", "The meeting is saved and on its way."],
+    "meet.save.no_title": ["عنوانی برای جلسه بنویسید.", "Give the meeting a title."],
+    "meet.save.no_project": ["پروژهٔ جلسه را انتخاب کنید.", "Choose the meeting's project."],
+    "meet.save.too_many": ["حداکثر ۶۰ نفر.", "60 people at most."],
+    "meet.save.recording": ["ضبط هنوز تمام نشده است.", "The recording hasn't stopped yet."],
+    "meet.save.sending": ["این جلسه در راه سرور است؛ منتظر جوابش بمانید.", "This meeting is on its way to the server; wait for its answer."],
+    "meet.save.shared": ["این جلسه پیش‌تر فرستاده شده است.", "This meeting has already been shared."],
+    "meet.save.file_problem": ["فایل صدای این جلسه خوانده نشد.", "This meeting's sound file couldn't be read."],
+    "meet.save.gone": ["این ضبط دیگر روی این دستگاه نیست.", "This recording is no longer on this device."],
+    "meet.no_projects": ["در هیچ پروژه‌ای اجازهٔ فرستادن جلسه ندارید.", "You may not share meetings on any project."],
+    "meet.page": ["جلسه", "Meeting"],
+    "meet.date": ["تاریخ", "Date"],
+    "meet.start_time": ["ساعت شروع", "Start time"],
+    "meet.length": ["مدت", "Length"],
+    "meet.recorded_by": ["ضبط: {0}", "Recorded by {0}"],
+    "meet.approved_by": ["تأیید: {0}", "Approved by {0}"],
+    "meet.made_by": ["سازندهٔ متن: {0} (هنوز تأیید نشده)", "Transcript made by {0} (not approved yet)"],
+    "meet.delete": ["پاک کردن از این دستگاه", "Delete from this device"],
+    "meet.send_again": ["دوباره بفرست", "Send again"],
+    "meet.delete_ask": ["این ضبط از این دستگاه پاک می‌شود و برنمی‌گردد. پاک شود؟", "This recording is deleted from this device and can't be brought back. Delete it?"],
+    "meet.pause": ["مکث", "Pause"],
+    "meet.resume": ["ادامه", "Resume"],
+    "meet.busy": ["جلسه‌ای همین حالا در حال ضبط است.", "A meeting is already being recorded."],
+    "meet.mic_denied": ["برای ضبط جلسه، به برنامه اجازهٔ میکروفون بدهید.", "To record a meeting, allow the app to use the microphone."],
+    "meet.kind_voice": ["صدا", "Voice"],
+    "meet.kind_video": ["ویدیو", "Video"],
+    "meet.camera_denied": ["برای ضبط ویدیوی جلسه، به برنامه اجازهٔ دوربین بدهید.", "To film a meeting, allow the app to use the camera."],
+    "meet.picture_most": ["تصویر به بیشترین تعداد بخشِ یک جلسه رسید و متوقف شد؛ صدا همچنان ضبط می‌شود.", "The picture reached the most parts a meeting can have and stopped; the sound is still being recorded."],
+    "meet.video_parts": ["ویدیوی جلسه", "The meeting's video"],
+    "meet.video_part": ["بخش {0} · {1} تا {2}", "Part {0} · {1} to {2}"],
+    "meet.video_note": ["بخش‌ها فقط تصویرند؛ صدای جلسه جداگانه نگه داشته می‌شود.", "The parts are picture only; the meeting's sound is kept on its own."],
+    "meet.video_waiting": ["بخشی از ویدیو هنوز در راه است؛ ویدیو فقط با وای‌فای فرستاده می‌شود.", "Part of the video is still on its way; video is sent on Wi-Fi only."],
+    "meet.section_head": ["بخش {0}: {1} ({2} ← {3})", "Section {0}: {1} ({2} → {3})"],
+    "meet.section_head_plain": ["بخش {0} ({1} ← {2})", "Section {0} ({1} → {2})"],
+    "meet.transcript": ["متن جلسه", "Transcript"],
+    "meet.no_transcript": ["این جلسه هنوز متن ندارد.", "This meeting has no transcript yet."],
+    "meet.transcript_unreadable": ["این متن جلسه خوانده نمی‌شود.", "This transcript can't be read."],
+    "meet.no_sound_file": ["صدای این جلسه هنوز روی سرور نیست.", "This meeting's sound isn't on the server yet."],
+    "meet.cant_play": ["صدای این جلسه روی این دستگاه پخش نمی‌شود.", "This meeting's sound can't be played on this device."],
+    "meet.back5": ["۵ ثانیه عقب", "Back 5 s"],
+    "meet.unsure_hint": ["خط‌های زیرخط‌دار را مدل با اطمینان نشنیده است.", "Underlined lines are ones the model wasn't sure of."],
+    "meet.gone": ["این جلسه دیگر اینجا نیست.", "This meeting is no longer here."],
+    "meeting.refused.project": ["پروژهٔ این جلسه دیگر آن را نمی‌پذیرد. پروژهٔ دیگری برایش انتخاب کنید.", "Its project can no longer take it. Choose another project for it."],
+    "meeting.refused.sound_exists": ["این جلسه روی سرور صدای دیگری دارد.", "This meeting already has another sound on the server."],
+    "meeting.refused.part_exists": ["این بخش از فیلم جلسه روی سرور فایل دیگری دارد.", "This part of the meeting's video already has another file on the server."],
+    "settings.signout_recording": ["جلسه‌ای در حال ضبط است. پیش از خروج از حساب، ضبط را تمام کنید.", "A meeting is being recorded. Stop it before signing out."],
+    "settings.signout_meeting_one": ["{0} جلسه روی این دستگاه هنوز فرستاده نشده است. با خروج از حساب پاک می‌شود.", "{0} meeting on this device hasn't been sent. Signing out deletes it."],
+    "settings.signout_meetings": ["{0} جلسه روی این دستگاه هنوز فرستاده نشده است. با خروج از حساب پاک می‌شوند.", "{0} meetings on this device haven't been sent. Signing out deletes them."],
+    "wait.title": ["در انتظار فرستادن", "Waiting to send"],
+    "wait.for_wifi": ["در انتظار وای‌فای", "Waiting for Wi-Fi"],
+    "meet.chip.sending": ["در انتظار فرستادن", "Waiting to send"],
+    "web.meet.screen_on": ["این صفحه را باز و صفحهٔ گوشی را روشن نگه دارید. اگر گوشی قفل شود یا به برنامهٔ دیگری بروید، ضبط مکث می‌کند.", "Keep this page open and the screen on. If the phone locks or you switch to another app, the recording pauses."],
+    "web.meet.was_away": ["صفحه مدتی بسته بود و آن مدت ضبط نشد؛ ضبط دوباره ادامه دارد.", "The page was closed for a while, and that time wasn't recorded; recording has carried on."],
+    "web.meet.recovered": ["صفحه هنگام ضبط بسته شد. {0} از جلسه نگه داشته شد.", "The page closed while recording. {0} was kept."],
+    "web.meet.unsupported": ["این مرورگر نمی‌تواند جلسه را ضبط کند. iOS را به‌روز کنید.", "This browser can't record a meeting. Update iOS."],
+    "web.meet.fetch_sound": ["گرفتن صدای جلسه", "Fetch the sound"],
+    "web.meet.fetch_transcript": ["گرفتن متن جلسه", "Fetch the transcript"],
+    "web.meet.wait_transcript": ["در انتظار متن: یک گوشی اندروید یا لپ‌تاپِ پروژه آن را می‌سازد، وقتی کسی آنجا «ساختن متن جلسه» را بزند.", "Waiting for a transcript: an Android phone or laptop of the project makes it when someone presses Make transcript there."],
+    "web.meet.fetch_part": ["گرفتن و پخش این بخش", "Fetch and play this part"],
+    "web.meet.fetching": ["در حال گرفتن… {0}٪", "Fetching… {0}%"],
+    "web.meet.tap_line": ["روی هر خط بزنید تا صدا از همان‌جا پخش شود.", "Tap a line to play the sound from there."],
+    "web.meet.send_video": ["فرستادن ویدیو (فقط با وای‌فای)", "Send the video (Wi-Fi only)"],
+    "web.meet.send_video_ask": ["ویدیوی این جلسه {0} مگابایت است. گوشی الان به وای‌فای وصل است؟", "This meeting's video is {0} MB. Is the phone on Wi-Fi now?"],
+    "web.meet.video_wait": ["صدا فرستاده شد. ویدیو وقتی فرستاده می‌شود که با وای‌فای «فرستادن ویدیو» را بزنید؛ آیفون به این صفحه نمی‌گوید به وای‌فای وصل است یا اینترنت همراه.", "The sound is sent. The video goes when you press Send the video on Wi-Fi; the iPhone doesn't tell this page whether it's on Wi-Fi or mobile data."],
+    "web.meet.refused": ["فرستاده نشد: {0}", "Not sent: {0}"],
+    "web.meet.other_project": ["فرستادن برای پروژهٔ دیگر", "Send to another project"],
+    "web.meet.picture_lost": ["دوربین در دسترس نیست؛ صدا همچنان ضبط می‌شود.", "The camera isn't available; the sound is still being recorded."],
+    "web.meet.sound_lost": ["ضبط صدا متوقف شد. «پایان ضبط» را بزنید تا آنچه ضبط شده نگه داشته شود.", "The sound recording stopped. Press Stop to keep what was recorded."],
+  };
+  const M = key => T(...MEET[key]);
+  /** A text with {0}, {1} filled in as given (times and names are already in the language's digits). */
+  const fillRaw = (pair, ...args) => args.reduce((s, a, i) => s.split('{' + i + '}').join(String(a)), T(...pair));
+  // What the recorder and the sending queue refuse with, in the words above.
+  const MEET_CODES = { recording_busy: 'meet.busy', unsupported: 'web.meet.unsupported', recording: 'meet.save.recording', sending: 'meet.save.sending',
+    shared: 'meet.save.shared', gone: 'meet.save.gone', file_problem: 'meet.save.file_problem', file_missing: 'meet.save.file_problem',
+    sound_exists: 'meeting.refused.sound_exists', part_exists: 'meeting.refused.part_exists', mic_denied: 'meet.mic_denied', camera_denied: 'meet.camera_denied' };
+  const explain = e => e && Object.hasOwn(MEET_CODES, e.code) ? M(MEET_CODES[e.code])
+    : T(...(e && Object.hasOwn(ERRORS, e.code) ? ERRORS[e.code] : ['نشد. دوباره امتحان کنید.', 'That didn’t work. Try again.']));
 
   // ---------- small helpers ----------
   function el(tag, props, ...kids) {
@@ -182,7 +340,7 @@
   }
   function tabs(now) {
     const names = { calendar: ['تقویم', 'Calendar'], tasks: ['کارهای من', 'My tasks'], chat: ['پیام‌ها', 'Messages'], people: ['طرف‌حساب‌ها', 'Contacts'], more: ['بیشتر', 'More'] };
-    return el('nav', { className: 'tabs' }, TABS.filter(t => t !== 'people' || C.isAdmin(app.me().role)).map(t =>
+    return el('nav', { className: 'tabs' }, TABS.filter(t => t !== 'people' || app.can('useContacts')).map(t =>
       el('button', { type: 'button', onclick: () => tab(t), 'aria-current': t === now ? 'page' : null }, icon(t), T(...names[t]),
         t === 'chat' && threads().some(isNew) ? el('span', { className: 'dot', role: 'img', 'aria-label': T('پیام تازه', 'New message') }) : null)));
   }
@@ -194,7 +352,9 @@
       el('p', { className: 'small', textContent: `${p ? p.name : ''} · ${T('تا', 'until')} ${when(t.deadlineUtc)}` }));
   }
   function stepButton(t) {
-    const next = app.nextStep(t, mineOn(t));
+    const next = app.nextStep(t, mineOn(t)), wait = app.doneLock(t);
+    // A parent's Done waits until every live part is ticked (docs/wbs-design.md 2.2 and 10.5); Seen and Started stay free.
+    if (wait) return el('div', {}, el('p', { textContent: fillIn(TREE.parts_done, wait[0], wait[1]) }), el('p', { className: 'small', textContent: T(...TREE.locked) }));
     return next && button(T(...STEP[next[1]]), e => press(e.currentTarget, () => app.call(next[0], { taskId: t.id })));
   }
   const gonePage = () => ({ title: '', body: [empty('پیدا نشد؛ شاید تغییر کرده باشد.', 'Not found; it may have changed.')] });
@@ -244,7 +404,8 @@
         el('div', { className: 'card' }, el('h2', { textContent: t.title }), t.description ? el('p', { textContent: t.description }) : null,
           el('p', { className: 'small', textContent: `${T('شروع', 'Start')}: ${when(t.startUtc)}\n${T('مهلت', 'Deadline')}: ${when(t.deadlineUtc)}` }), stepButton(t)),
         el('div', { className: 'card' }, el('h2', { textContent: T('افراد', 'People') }), t.people.map(a => el('p', { className: 'row' }, el('span', { textContent: nameOf(a.memberId) }), tag(app.color(t, a))))),
-        button(`${T('گفتگو', 'Comments')} (${digits(app.messages(ch).length)})`, () => go({ name: 'thread', channel: ch }), 'quiet')] };
+        button(`${T('گفتگو', 'Comments')} (${digits(app.messages(ch).length)})`, () => go({ name: 'thread', channel: ch }), 'quiet'), ' ',
+        button(T(...TREE.show_in), () => go({ name: 'tree', id: t.projectId, focus: t.id }), 'quiet')] };
     },
     chat() {
       const line = ch => {
@@ -291,12 +452,17 @@
           : ['این گوشی منتظر تأیید خودکار از برنامه مدیر است؛ معمولاً چند دقیقه.', 'This phone is waiting for the manager’s app to approve it by itself; usually a few minutes.'] }[app.lockState()];
       const code = el('span', { className: 'ltr' }); app.myCode().then(c => { code.textContent = c; });
       const open = (name, fa, en) => card(() => go({ name }), el('h2', { textContent: T(fa, en) }));
-      return { title: T('بیشتر', 'More'), body: [open('projects', 'پروژه‌ها و اسناد', 'Projects and papers'), open('notes', 'یادداشت‌های خصوصی', 'Private notes'),
+      return { title: T('بیشتر', 'More'), body: [card(() => go({ name: 'meetings' }), el('h2', { textContent: M('meet.tab') })),
+        open('projects', 'پروژه‌ها و اسناد', 'Projects and papers'), open('notes', 'یادداشت‌های خصوصی', 'Private notes'),
         el('div', { className: 'card' }, el('h2', { textContent: T('رمزگذاری', 'Encryption') }), el('p', { textContent: T(...lock) }), el('p', { className: 'small' }, T('کد این گوشی: ', 'This phone’s code: '), code)),
         el('div', { className: 'card' }, el('h2', { textContent: app.me().displayName }), el('p', { className: 'small' }, T('نسخه آیفون ', 'iPhone version '), el('span', { className: 'ltr', textContent: CFG.version })),
           button(lang === 'fa' ? 'English' : 'فارسی', e => press(e.currentTarget, () => app.call('setMyLanguage', { lang: lang === 'fa' ? 'en' : 'fa' })), 'quiet'), ' ',
-          button(T('خروج', 'Sign out'), e => {
-            if (confirm(T('از حساب خارج می‌شوید و اطلاعات شرکت از این گوشی پاک می‌شود. ادامه؟', 'You will be signed out and the company’s data is removed from this phone. Continue?'))) press(e.currentTarget, () => app.signOut());
+          button(T('خروج', 'Sign out'), async e => {
+            // Never under a running recording; recordings not yet sent are counted in the question, as in the apps.
+            if (meetRec.active) return say(M('settings.signout_recording'), true);
+            const btn = e.currentTarget, n = await app.unsentMeetings();
+            const lost = n ? fillIn(MEET[n === 1 ? 'settings.signout_meeting_one' : 'settings.signout_meetings'], n) + '\n\n' : '';
+            if (confirm(lost + T('از حساب خارج می‌شوید و اطلاعات شرکت از این گوشی پاک می‌شود. ادامه؟', 'You will be signed out and the company’s data is removed from this phone. Continue?'))) press(btn, () => app.signOut());
           }, 'quiet red')),
         el('p', { className: 'small', textContent: T('مدیریت، مالی، سندها و اکسل در برنامه اندروید و ویندوز هستند.', 'Managing, money, documents and Excel are in the Android and Windows apps.') })] };
     },
@@ -306,11 +472,46 @@
       const p = app.project(v.id);
       if (!p) return gonePage();
       const fs = app.papers(p.id), ts = app.tasks().filter(t => t.projectId === p.id);
-      return { title: p.name, body: [button(T('گفتگوی پروژه', 'Project chat'), () => go({ name: 'thread', channel: 'project:' + p.id }), 'quiet'), el('p'),
+      return { title: p.name, body: [button(T('گفتگوی پروژه', 'Project chat'), () => go({ name: 'thread', channel: 'project:' + p.id }), 'quiet'), ' ',
+        button(T(...TREE.button), () => go({ name: 'tree', id: p.id }), 'quiet'), el('p'),
         el('h2', { textContent: T('کارها', 'Tasks') }), ...(ts.length ? ts.map(taskCard) : [empty('کاری نیست.', 'No tasks.')]),
         el('h2', { textContent: T('اسناد', 'Papers') }), app.mayAddPaper(p.id) ? photoPick(p.id) : null, el('p'),
         ...(fs.length ? fs.map(f => card(() => go({ name: 'paper', id: f.id, project: p.id }), el('h2', { textContent: f.title || f.name }),
-          el('p', { className: 'small', textContent: [categoryText(f.category), nameOf(f.createdBy), when(f.createdAt)].join(' · ') }))) : [empty('سندی نیست.', 'No papers.')])] };
+          el('p', { className: 'small', textContent: [categoryText(f.category), nameOf(f.createdBy), when(f.createdAt)].join(' · ') }))) : [empty('سندی نیست.', 'No papers.')]),
+        el('h2', { textContent: M('meet.tab') }), app.mayRecord(p.id) ? button(M('meet.record'), () => go({ name: 'record', projectId: p.id })) : null, el('p'),
+        ...(app.meetings(p.id).length ? app.meetings(p.id).map(meetingCard) : [empty(...MEET['meet.none'])])] };
+    },
+    tree(v) {
+      // The work breakdown, read only (docs/wbs-design.md 10.5): building, moving and tick boxes are in the Android and Windows
+      // apps. Folding lasts while this screen is open.
+      v.folded = v.folded || new Set();
+      const b = app.breakdown(v.id, v.folded);
+      if (!b) return gonePage();
+      const p = app.project(v.id), parents = () => app.breakdown(v.id).rows.filter(r => r.parent).map(r => r.id);
+      const fold = id => { if (!v.folded.delete(id)) v.folded.add(id); draw(); };
+      const meter = pct => { const fillBar = el('i'); fillBar.style.width = pct + '%'; return el('div', { className: 'meter', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(pct) }, fillBar); };
+      const node = r => el('div', { className: 'node lv' + Math.min(r.level, 6) + (r.id === v.focus ? ' focus' : '') },
+        r.parent ? el('button', { type: 'button', className: 'fold', 'aria-expanded': String(!r.folded), 'aria-label': r.title, onclick: () => fold(r.id),
+          textContent: r.folded ? (lang === 'fa' ? '◀' : '▶') : '▼' }) : el('span', { className: 'fold' }),
+        el('span', { className: 'tick ' + r.box, role: 'img', 'aria-label': T(...MARKS[r.box]) }, r.box === 'full' ? '✓' : r.box === 'locked' ? '🔒' : ''),
+        el('div', { className: 'what' },
+          el('button', { type: 'button', className: 'name' + (r.parent ? ' parent' : '') + (r.late ? ' bad' : ''), textContent: r.title, onclick: () => go({ name: 'task', id: r.id }) }),
+          // separate pieces with a gap, not " · ": in Persian the dot would read as the digit zero (۰)
+          el('div', { className: 'facts small' },
+            el('span', { className: r.late ? 'bad' : '', textContent: dayText(dayOf(r.deadlineUtc)) }),
+            r.pastParent ? el('span', { className: 'amber', role: 'img', 'aria-label': T(...TREE.past_parent), textContent: '!' }) : null,
+            r.level > 6 ? el('span', { className: 'lvl', textContent: digits(r.level) }) : null,
+            r.parent ? el('span', { textContent: fillIn(TREE.parts, r.parts[0], r.parts[1]) }) : null,
+            r.ready ? el('span', { className: 'ok', textContent: T(...TREE.ready) }) : null,
+            r.nobody ? el('span', { className: 'amber', textContent: T(...TREE.nobody) }) : null),
+          r.parent ? meter(r.percent) : null));
+      if (v.focus && !v.scrolled) { v.scrolled = true; setTimeout(() => { const n = document.querySelector('.node.focus'); if (n) n.scrollIntoView({ block: 'center' }); }); }
+      return { title: T(...TREE.title), body: [
+        el('div', { className: 'card' }, el('h2', { textContent: p.name }), meter(b.percent),
+          el('div', { className: 'facts small' }, el('span', { textContent: digits(b.percent) + '%' }), el('span', { textContent: fillIn(TREE.parts, b.roots[0], b.roots[1]) }))),
+        ...(b.rows.some(r => r.parent) || v.folded.size ? [button(T(...TREE.expand_all), () => { v.folded.clear(); draw(); }, 'quiet'), ' ',
+          button(T(...TREE.collapse_all), () => { v.folded = new Set(parents()); draw(); }, 'quiet'), el('p')] : []),
+        ...(b.rows.length ? b.rows.map(node) : [empty(...TREE.empty)])] };
     },
     paper(v) {
       const f = app.papers(v.project).find(x => x.id === v.id);
@@ -327,6 +528,116 @@
           : mime.startsWith('video/') ? el('video', { src: v.url, controls: true, playsInline: true }) : null,
         share ? button(T('باز کردن یا ذخیره', 'Open or save'), () => navigator.share({ files: [file] }).catch(() => {})) : file ? el('a', { className: 'go', href: v.url, download: f.name, textContent: T('ذخیره', 'Save') }) : null] };
     },
+    // ---------- meetings (docs/meetings-design.md section 7, and the owner's iPhone answer of 2026-12-25) ----------
+    meetings() {
+      const list = app.meetings(), mayRecord = app.recordProjects().length > 0, a = meetRec.active;
+      const mine = local.filter(r => r.state !== 'queued' && r.state !== 'refused').map(r => r.state === 'stopped'
+        ? card(() => go({ name: 'meetsave', id: r.id }), el('h2', { textContent: fillRaw(MEET['meet.default_title'], jdate(r.startedAt)) }),
+          el('p', { className: 'small', textContent: [lengthText(r.durationMs), M('meet.state.stopped')].join(' · ') }))
+        : card(() => go({ name: 'record' }), el('h2', { textContent: M(a && !a.running ? 'meet.state.paused' : 'meet.state.recording') })));
+      return { title: M('meet.tab'), body: [
+        mayRecord && !a ? button(M('meet.record'), () => go({ name: 'record' })) : null,
+        ...(mine.length || lines.length ? [el('h2', { textContent: M('meet.on_device') }), ...mine, ...lines.map(waitingLine)] : []),
+        el('h2', { textContent: M('meet.list') }),
+        ...(list.length ? list.map(meetingCard) : [empty(...MEET['meet.none']), el('p', { className: 'small center', textContent: M(mayRecord ? 'meet.none_hint' : 'meet.none_hint_view') })])] };
+    },
+    meeting(v) { // drawn again as news comes; the sound and the parts keep their own elements, so nothing playing stops
+      const m = app.meeting(v.id);
+      if (!m) return { title: M('meet.page'), body: [empty(...MEET['meet.gone'])] };
+      const f = app.meetingFiles(m.id), p = app.project(m.projectId), start = C.tehran(Date.parse(m.startedAt));
+      const people = (m.attendees || []).map(x => x.memberId ? nameOf(x.memberId) : x.name).join('، ');
+      const head = el('div', { className: 'card' }, el('h2', { textContent: m.title }), p ? el('p', { className: 'small', textContent: p.name }) : null,
+        el('div', { className: 'facts small' }, el('span', { textContent: `${M('meet.date')}: ${jdate(m.startedAt)}` }),
+          el('span', {}, `${M('meet.start_time')}: `, el('span', { className: 'ltr', textContent: clock(start) })),
+          el('span', {}, `${M('meet.length')}: `, el('span', { className: 'ltr', textContent: lengthText(m.durationMs) }))),
+        people ? el('p', { className: 'small', textContent: `${M('meet.people')}: ${people}` }) : null,
+        el('p', { className: 'small', textContent: fillRaw(MEET['meet.recorded_by'], nameOf(m.recordedBy)) }),
+        Meet.whoLine(m) ? el('p', { className: 'small', textContent: whoText(Meet.whoLine(m)) }) : null,
+        el('p', {}, chip(m)));
+      // The sound: one element for the screen's life, so fetching the transcript never stops what is playing.
+      if (v.url && !v.audio) {
+        v.audio = el('audio', { controls: true, src: v.url, preload: 'auto' });
+        v.audio.ontimeupdate = () => light(v);
+        v.audio.onerror = () => say(M('meet.cant_play'), true);
+        if (v.seekTo != null) { const at = v.seekTo; v.seekTo = null; v.audio.addEventListener('loadedmetadata', () => { v.audio.currentTime = at / 1000; v.audio.play().catch(() => {}); }, { once: true }); }
+      }
+      v.prog = el('p', { className: 'small', role: 'status' });
+      const sound = !f.sound ? el('p', { className: 'small', textContent: M('meet.no_sound_file') })
+        : v.audio ? el('div', {}, v.audio, button(M('meet.back5'), () => { v.audio.currentTime = Math.max(0, v.audio.currentTime - 5); }, 'quiet'))
+          : button(M('web.meet.fetch_sound'), e => fetchSound(v, f.sound, e.currentTarget), 'quiet');
+      v.lineEls = [];
+      let words;
+      if (!f.transcript) words = [el('p', { className: 'small', textContent: M(Meet.noTranscript(m)) })]; // the iPhone can't make one (f1)
+      else if (v.txBad) words = [el('p', { className: 'bad', textContent: M('meet.transcript_unreadable') })];
+      else if (!v.tx) words = [button(M('web.meet.fetch_transcript'), e => fetchTranscript(v, m, f.transcript, e.currentTarget), 'quiet')];
+      else words = transcriptView(v, m);
+      return { title: M('meet.page'), body: [head, el('h2', { textContent: M('meet.transcript') }), sound, v.prog, ...words, ...videoParts(v, m, f)] };
+    },
+    record: form(v => {
+      const a = meetRec.active;
+      if (!a) {
+        if (!app.recordProjects().length) return { title: M('meet.record'), body: [empty(...MEET['meet.no_projects'])] };
+        v.kind = v.kind || 'voice';
+        const pickKind = k => button(M(k === 'voice' ? 'meet.kind_voice' : 'meet.kind_video'), () => { v.kind = k; draw(true); }, v.kind === k ? '' : 'quiet', { 'aria-pressed': String(v.kind === k) });
+        return { title: M('meet.record'), body: [
+          el('div', { className: 'card' }, el('p', { textContent: M('meet.tell_room') }), el('p', { className: 'small', textContent: M('web.meet.screen_on') })),
+          el('div', { className: 'row' }, pickKind('voice'), pickKind('video')),
+          button(M('meet.start'), e => startMeeting(e.currentTarget, v))] };
+      }
+      timeEl = el('p', { className: 'clock ltr', textContent: lengthText(a.elapsed), 'aria-live': 'off' });
+      if (stream && stream.getVideoTracks().length && !preview) { preview = el('video', { muted: true, playsInline: true, autoplay: true, className: 'media' }); preview.srcObject = stream; }
+      return { title: M(a.running ? 'meet.state.recording' : 'meet.state.paused'), body: [
+        el('div', { className: 'center' }, timeEl, el('p', { className: 'small', textContent: M(a.running ? 'meet.state.recording' : 'meet.state.paused') })),
+        a.kind === 'video' ? preview : null,
+        a.kind === 'video' && a.pictureFull ? el('p', { className: 'small', textContent: M('meet.picture_most') }) : null,
+        a.kind === 'video' && a.pictureLost ? el('p', { className: 'small', textContent: M('web.meet.picture_lost') }) : null,
+        soundLost ? el('p', { className: 'bad', textContent: M('web.meet.sound_lost') }) : null,
+        el('div', { className: 'center' },
+          button(M(a.running ? 'meet.pause' : 'meet.resume'), e => press(e.currentTarget, async () => { await (a.running ? meetRec.pause() : meetRec.resume()); draw(true); }), 'quiet'), ' ',
+          a.canMark ? button(M('meet.new_topic'), () => { const t = prompt(M('meet.topic_title'), ''); if (t !== null) { meetRec.mark(t); draw(true); } }, 'quiet') : null, ' ',
+          button(M('meet.stop'), e => stopMeeting(e.currentTarget), 'stop')),
+        a.marks.length ? el('div', { className: 'card' }, el('h2', { textContent: M('meet.marks') }),
+          a.marks.map(k => el('p', { className: 'small' }, el('span', { className: 'ltr', textContent: stampText(k.atMs) }), ' ', k.title || M('meet.untitled')))) : null,
+        el('p', { className: 'small', textContent: M('web.meet.screen_on') })] };
+    }),
+    meetsave: form(v => {
+      const r = local.find(x => x.id === v.id);
+      if (!r || !Array.isArray(r.files) || (r.state !== 'stopped' && r.state !== 'refused')) return { title: M('meet.save_title'), body: [empty(...MEET['meet.save.gone'])] };
+      const choices = app.recordProjects();
+      if (!choices.length) return { title: M('meet.save_title'), body: [empty(...MEET['meet.no_projects'])] };
+      const has = id => choices.some(p => p.id === id);
+      if (!has(v.projectId)) v.projectId = has(r.meeting && r.meeting.projectId) ? r.meeting.projectId : has(r.projectId) ? r.projectId : choices.length === 1 ? choices[0].id : '';
+      if (v.title === undefined) v.title = r.meeting ? r.meeting.title : fillRaw(MEET['meet.default_title'], jdate(r.startedAt));
+      v.picked = v.picked || new Set(); if (v.guests === undefined) v.guests = '';
+      const title = el('input', { type: 'text', maxLength: 200, value: v.title, oninput: () => { v.title = title.value; } });
+      const proj = el('select', { onchange: () => { v.projectId = proj.value; v.picked.clear(); draw(true); } },
+        el('option', { value: '', textContent: '—' }), choices.map(p => el('option', { value: p.id, textContent: p.name, selected: p.id === v.projectId })));
+      const ppl = v.projectId ? app.people().filter(x => app.onProject(v.projectId, x.id)) : [];
+      const guests = el('textarea', { rows: 3, value: v.guests, oninput: () => { v.guests = guests.value; } });
+      const share = btn => {
+        const t = v.title.trim(), names = v.guests.split('\n').map(x => C.clean(x).slice(0, 80)).filter(Boolean);
+        if (!t) return say(M('meet.save.no_title'), true);
+        if (!v.projectId) return say(M('meet.save.no_project'), true);
+        if (v.picked.size + names.length > 60) return say(M('meet.save.too_many'), true);
+        const attendees = [...v.picked].filter(id => ppl.some(x => x.id === id)).map(memberId => ({ memberId })).concat(names.map(name => ({ name })));
+        press(btn, async () => {
+          notice = { text: M('meet.preparing') }; drawBars();
+          await meetBox.share(r.id, { projectId: v.projectId, title: t, attendees });
+          await refreshLocal();
+          if (view() === v) { stack[stack.length - 1] = { name: 'meetings' }; notice = { text: M('meet.saved') }; draw(true); }
+          sendMeetings();
+        });
+      };
+      return { title: M('meet.save_title'), body: [
+        el('label', {}, M('meet.title_label'), title), el('label', {}, M('meet.project'), proj),
+        ppl.length ? el('div', {}, el('label', {}, M('meet.people')), ppl.map(x => el('label', { className: 'check' },
+          el('input', { type: 'checkbox', checked: v.picked.has(x.id), onchange: e => { if (e.target.checked) v.picked.add(x.id); else v.picked.delete(x.id); } }), ' ', x.displayName))) : null,
+        el('label', {}, M('meet.guests'), guests),
+        button(M('meet.share'), e => share(e.currentTarget)), ' ',
+        button(M('meet.not_now'), () => { stack[stack.length - 1] = { name: 'meetings' }; draw(true); }, 'quiet'),
+        el('p', { className: 'small', textContent: M('meet.not_now_hint') }), el('p'),
+        button(M('meet.delete'), e => { if (confirm(M('meet.delete_ask'))) press(e.currentTarget, async () => { await meetBox.remove(r.id); await refreshLocal(); if (view() === v) { stack[stack.length - 1] = { name: 'meetings' }; draw(true); } }); }, 'quiet red')] };
+    }),
     photo: form(v => {
       const name = el('input', { type: 'text', maxLength: 120 }), id = app.uuid(), cat = el('select', {}, CATEGORIES.map(([k, fa, en]) => el('option', { value: k, textContent: T(fa, en) })));
       return { title: T('سند تازه', 'New paper'), body: [el('img', { className: 'full', src: v.url, alt: T('عکس سند', 'Photo of the paper') }), el('label', {}, T('نام سند', 'Name of the paper'), name), el('label', {}, T('نوع', 'Kind'), cat),
@@ -434,6 +745,145 @@
   }
   function stopAll() { if (recorder) recorder.cancel(); editing = null; blobs.leave(); }
 
+  // ---------- meetings: reading and listening, recording, sending (web/app/meet.js holds the rules) ----------
+  const meetRec = Meet.recorder({ store: db.meet, Recorder: window.MediaRecorder, uuid: () => app.uuid() });
+  const meetBox = Meet.outbox({ store: db.meet, call: (a, p) => app.call(a, p), sync: () => app.sync(), files: id => app.meetingFiles(id), uuid: () => app.uuid(), epoch: () => app.epoch() });
+  let local = [], lines = [], stream = null, preview = null, timeEl = null, wake = null, away = false, ticker = null, soundLost = false;
+  const lengthText = ms => C.transcript.length(ms, lang), stampText = ms => C.transcript.stamp(ms, lang);
+  const jdate = iso => { const j = C.jalali(C.tehran(Date.parse(iso) || 0).day); return `${digits(j.d)} ${month(j)} ${digits(j.y)}`; };
+  async function refreshLocal() {
+    try { local = await db.meet.all(); lines = await meetBox.lines(); } catch { local = []; lines = []; }
+    if (/^meetings\|/.test(drawn)) draw(true);
+  }
+  const sendMeetings = video => meetBox.run({ video: !!video }).catch(() => {}).then(refreshLocal);
+  /** "Transcript made by Sara (not approved yet)" or "Approved by Sara": the name the page has for him, never an id or a Gmail. */
+  const whoText = w => fillRaw(MEET[w[0]], (app.person(w[1]) || {}).displayName || M('meet.someone'));
+  // No "Being transcribed on <name>'s device": there is no claim (the owner's ruling of 2026-12-26: no lock).
+  function chip(m) {
+    const key = m.approvedBy ? 'meet.chip.approved' : m.transcriptId ? 'meet.chip.ready' : m.soundId ? 'meet.chip.waiting' : 'meet.chip.no_sound';
+    return el('span', { className: 'tag ' + (m.approvedBy ? 'Done' : m.transcriptId ? 'Started' : 'Assigned'), textContent: M(key) });
+  }
+  const meetingCard = m => { const p = app.project(m.projectId); return card(() => go({ name: 'meeting', id: m.id }), el('div', { className: 'row' }, el('h2', { textContent: m.title }), chip(m)),
+    el('p', { className: 'small', textContent: [p ? p.name : '', jdate(m.startedAt), lengthText(m.durationMs)].filter(Boolean).join(' · ') })); };
+  /** One line of Waiting to send: progress, the video waiting for Wi-Fi, or why it wasn't sent. */
+  function waitingLine(l) {
+    const p = app.project(l.projectId), head = el('h2', { textContent: l.title || fillRaw(MEET['meet.default_title'], jdate(l.startedAt)) });
+    const why = c => ['not_on_project', 'project_archived', 'not_found', 'forbidden'].includes(c) ? M('meeting.refused.project') : explain({ code: c });
+    if (l.state === 'refused') return el('div', { className: 'card' }, head, el('p', { className: 'bad', textContent: fillRaw(MEET['web.meet.refused'], why(l.error)) }),
+      l.shared ? button(M('meet.send_again'), e => press(e.currentTarget, async () => { await meetBox.resend(l.id); await sendMeetings(false); }), 'quiet') : null,
+      !l.shared && !l.files.some(f => f.done) ? button(M('web.meet.other_project'), () => go({ name: 'meetsave', id: l.id }), 'quiet') : null, ' ',
+      button(M('meet.delete'), e => { if (confirm(M('meet.delete_ask'))) press(e.currentTarget, async () => { await meetBox.remove(l.id); await refreshLocal(); }); }, 'quiet red'));
+    if (l.state === 'video_waiting') {
+      const mb = Math.max(1, Math.round(l.videoBytes / 1048576));
+      return el('div', { className: 'card' }, head, el('p', { className: 'small', textContent: M('web.meet.video_wait') }),
+        button(M('web.meet.send_video'), e => { if (confirm(fillIn(MEET['web.meet.send_video_ask'], mb))) press(e.currentTarget, () => sendMeetings(true)); }, 'quiet'));
+    }
+    return el('div', { className: 'card' }, head, el('p', { className: 'small', textContent: [p ? p.name : '', fillIn(MEET['meet.state.sending'], l.percent)].filter(Boolean).join(' · ') }));
+  }
+  /** Fetches a meeting file with its progress on the screen; the screen is drawn again once it is here. */
+  async function fetchInto(v, row, btn, done) {
+    await press(btn, async () => {
+      const b = await Meet.fetchFile(app.call, row, (got, all) => { if (v.prog) v.prog.textContent = fillIn(MEET['web.meet.fetching'], Math.floor(got * 100 / all)); });
+      if (view() === v) await done(b);
+    });
+    if (view() === v) draw(true);
+  }
+  const fetchSound = (v, row, btn) => fetchInto(v, row, btn, async b => { v.url = keepUrl(b); });
+  const fetchTranscript = (v, m, row, btn) => fetchInto(v, row, btn, async b => {
+    const r = C.transcript.parse(await b.text(), m.id, m.durationMs); // the same strict rules as the apps (5.5)
+    if (r.error) v.txBad = true; else v.tx = r.transcript;
+  });
+  /** The transcript laid out like the document (sections, turns with time and speaker); a tap on a line plays from there. */
+  function transcriptView(v, m) {
+    const t = v.tx, name = n => { const s = t.speakers.find(x => x.n === n); return s ? s.name : ''; }, f = app.meetingFiles(m.id);
+    const seek = l => {
+      if (v.audio) { v.audio.currentTime = l.startMs / 1000; v.audio.play().catch(() => {}); return; }
+      if (f.sound) { v.seekTo = l.startMs; fetchSound(v, f.sound, null); }
+    };
+    const out = [el('p', { className: 'small', textContent: M('web.meet.tap_line') })];
+    if (t.lines.some(l => l.unsure)) out.push(el('p', { className: 'small', textContent: M('meet.unsure_hint') }));
+    C.transcript.layout(t, m.durationMs).forEach((s, i) => {
+      const range = [stampText(s.fromMs), stampText(s.toMs)];
+      out.push(el('h2', { className: 'section', textContent: s.title ? fillRaw(MEET['meet.section_head'], digits(i + 1), s.title, ...range) : fillRaw(MEET['meet.section_head_plain'], digits(i + 1), ...range) }));
+      for (const u of s.turns) out.push(el('div', { className: 'turn' }, el('p', { className: 'small who' }, el('span', { className: 'ltr', textContent: `[${stampText(u.atMs)}]` }), ' ', name(u.speaker)),
+        u.lines.map(l => { const b = el('button', { type: 'button', className: 'line' + (l.unsure ? ' unsure' : '') + (l.action ? ' action' : ''), textContent: l.text || '…', onclick: () => seek(l) }); v.lineEls.push([l.startMs, b]); return b; })));
+    });
+    return out;
+  }
+  /** The line being heard turns green. */
+  function light(v) {
+    const ms = v.audio.currentTime * 1000, list = v.lineEls || [];
+    let lo = 0, hi = list.length - 1, at = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (list[mid][0] <= ms) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    const now = at >= 0 ? list[at][1] : null;
+    if (v.lit === now) return;
+    if (v.lit) v.lit.classList.remove('now');
+    if (now) now.classList.add('now');
+    v.lit = now;
+  }
+  /** A video meeting's picture parts on the server, in time order, each fetched and played here (silent: the sound is separate). */
+  function videoParts(v, m, f) {
+    if (m.kind !== 'video') return [];
+    v.parts = v.parts || {}; v.partEls = v.partEls || {};
+    const part = x => {
+      const at = (m.videoParts || []).find(y => y.index === x.partIndex) || { startMs: 0, durationMs: 0 }, n = (m.videoParts || []).indexOf(at) + 1;
+      return el('div', { className: 'card' }, el('p', { textContent: fillRaw(MEET['meet.video_part'], digits(n), stampText(at.startMs), stampText(at.startMs + at.durationMs)) }),
+        v.parts[x.id] ? (v.partEls[x.id] ||= el('video', { src: v.parts[x.id], controls: true, playsInline: true })) : button(M('web.meet.fetch_part'), e => fetchInto(v, x, e.currentTarget, async b => { v.parts[x.id] = keepUrl(b); }), 'quiet'));
+    };
+    return [el('h2', { textContent: M('meet.video_parts') }), el('p', { className: 'small', textContent: M('meet.video_note') }), ...f.parts.map(part),
+      f.parts.length < (m.videoParts || []).length ? el('p', { className: 'small', textContent: M('meet.video_waiting') }) : null];
+  }
+  async function keepAwake() { try { if ('wakeLock' in navigator && (!wake || wake.released)) wake = await navigator.wakeLock.request('screen'); } catch { wake = null; } }
+  function endStream() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null; preview = null; timeEl = null;
+    if (wake) wake.release().catch(() => {});
+    wake = null; clearInterval(ticker); ticker = null; away = false;
+  }
+  async function startMeeting(btn, v) {
+    if (localStorage.getItem('masdaco-told-room') !== '1') { if (!confirm(M('meet.tell_room'))) return; localStorage.setItem('masdaco-told-room', '1'); }
+    const video = v.kind === 'video';
+    await press(btn, async () => {
+      if (!window.MediaRecorder || !navigator.mediaDevices) throw new C.Stop('unsupported');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
+          video: video ? { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } } : false });
+      } catch { throw new C.Stop(video ? 'camera_denied' : 'mic_denied'); }
+      try {
+        await meetRec.start({ audio: new MediaStream(stream.getAudioTracks()), video: video ? new MediaStream(stream.getVideoTracks()) : null, kind: v.kind, projectId: v.projectId || '' });
+      } catch (e) { endStream(); throw e; }
+      soundLost = false;
+      for (const t of stream.getAudioTracks()) t.onended = () => { soundLost = true; if (/^record\|/.test(drawn)) draw(true); };
+      keepAwake();
+      ticker = setInterval(meetTick, 1000);
+    });
+    refreshLocal();
+    if (view() === v) draw(true);
+  }
+  async function meetTick() {
+    if (!meetRec.active) return;
+    await meetRec.tick();
+    const a = meetRec.active;
+    if (!a) { endStream(); await refreshLocal(); if (view().name === 'record') draw(true); return; } // 24 hours: stopped by itself
+    if (timeEl) timeEl.textContent = lengthText(a.elapsed);
+  }
+  async function stopMeeting(btn) {
+    let done = null;
+    await press(btn, async () => { done = await meetRec.stop(); });
+    endStream(); soundLost = false;
+    await refreshLocal();
+    if (view().name === 'record') { stack[stack.length - 1] = done ? { name: 'meetsave', id: done.id, projectId: done.projectId } : { name: 'meetings' }; draw(true); }
+  }
+  // While recording, the page must stay in front: Safari stops the microphone of a page put away. A put-away page pauses (a
+  // pause mark, as in the apps), and goes on by itself when it is back, saying so.
+  document.addEventListener('visibilitychange', () => {
+    const a = meetRec.active;
+    if (document.hidden) { if (a && a.running) { away = true; meetRec.pause(); } return; }
+    if (!a) return;
+    keepAwake();
+    if (away) { away = false; meetRec.resume().then(() => { say(M('web.meet.was_away')); if (/^record\|/.test(drawn)) draw(true); }); }
+  });
+
   // ---------- photos: made smaller here, which also removes the place and time hidden in them ----------
   function photoPick(projectId) {
     const input = el('input', { type: 'file', accept: 'image/*', onchange: () => {
@@ -515,11 +965,14 @@
   async function round() {
     if (!app.me() || document.hidden) return;
     last = Date.now();
-    try { await app.sync(); if (offline) { offline = false; drawBars(); } if (/^(calendar|tasks)\|/.test(drawn)) draw(); } // "late" appears by the clock alone
+    try { await app.sync(); if (offline) { offline = false; drawBars(); } if (/^(calendar|tasks)\|/.test(drawn)) draw(); sendMeetings(); } // "late" appears by the clock alone
     catch (e) { if (app.me() && e.code === 'offline' && !offline) { offline = true; drawBars(); } }
   }
   app.onChange(() => draw());
   app.onOut(reason => {
+    // A forced sign-out under a recording: it stops, and what it kept goes with the rest of the company's data.
+    if (meetRec.active) meetRec.stop().then(r => r && meetBox.remove(r.id)).catch(() => {});
+    endStream(); local = []; lines = [];
     stopAll(); stack = [{ name: 'calendar' }]; selected = null; offline = false; seen.clear(); drafts.clear();
     blobs.clear(); localStorage.removeItem('masdaco-read');
     if (reason) notice = { text: T('دسترسی این گوشی پایان یافت. اگر عضو هستید، دوباره وارد شوید.', 'This phone’s access has ended. If you are a member, sign in again.'), bad: true };
@@ -539,6 +992,11 @@
     try { await app.signIn(answer.token); } catch (e) { if (e.code === 'not_invited') joining = { name: '', email: answer.email }; throw e; }
   });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  if (app.me()) try { // the page closed while recording: what was saved so far is kept
+    const back = await meetRec.recover();
+    if (back.length) say(fillRaw(MEET['web.meet.recovered'], lengthText(back[0].durationMs)));
+  } catch { /* nothing to keep */ }
+  refreshLocal();
   round();
   if ('serviceWorker' in navigator) try {
     const had = !!navigator.serviceWorker.controller, reg = await navigator.serviceWorker.register('sw.js');

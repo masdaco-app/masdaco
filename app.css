@@ -55,3 +55,27 @@ img.full, img.media, video { display: block; max-width: 100%; border-radius: 10p
 .ltr { direction: ltr; unicode-bidi: isolate; display: inline-block; }
 .center { text-align: center; } .logo { width: 92px; height: 92px; border-radius: 22px; margin: 34px auto 10px; display: block; }
 ol { padding-inline-start: 22px; margin: 8px 0; }
+/* the work breakdown (docs/wbs-design.md 10.5): one step of indent per level up to 6, on the start side, so it flips in Persian.
+   The marks are round, not boxes: on this page they only show the state, nothing to tap. */
+.node { display: flex; align-items: flex-start; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.node.focus { background: var(--mine); }
+.lv2 { padding-inline-start: 16px; } .lv3 { padding-inline-start: 32px; } .lv4 { padding-inline-start: 48px; } .lv5 { padding-inline-start: 64px; } .lv6 { padding-inline-start: 80px; }
+.node .fold { flex: none; width: 36px; min-height: 36px; margin: 0; padding: 0; background: none; border: 0; color: var(--soft); font-size: 14px; font-weight: 400; }
+.tick { flex: none; width: 20px; height: 20px; margin-top: 7px; border: 2px solid #6b707a; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 11px; line-height: 1; color: #fff; }
+.tick.full { background: #13803b; border-color: #13803b; } .tick.half { border-color: #13803b; } .tick.half::after { content: ''; width: 8px; height: 8px; border-radius: 50%; background: #13803b; }
+.tick.locked { background: #6b707a; }
+.what { flex: 1; min-width: 0; }
+.node .name { display: block; width: 100%; margin: 0; padding: 4px 0 0; min-height: 30px; background: none; border: 0; color: inherit; font-weight: 400; text-align: start; overflow-wrap: anywhere; }
+.node .name.parent { font-weight: 700; } .node .name.bad { color: var(--red); }
+.meter { height: 4px; margin-top: 5px; border-radius: 2px; background: var(--line); overflow: hidden; } .meter i { display: block; height: 100%; background: #13803b; }
+.amber { color: #b45f10; font-weight: 700; } .ok { color: #13803b; font-weight: 700; }
+.lvl { border: 1px solid var(--line); border-radius: 6px; padding: 0 5px; font-size: 12px; }
+/* meetings (docs/meetings-design.md section 7): the transcript's lines are buttons that play the sound from there */
+.clock { font-size: 40px; font-weight: 700; margin: 8px 0 0; }
+button.stop { background: var(--red); border-color: var(--red); color: #fff; }
+.section { margin-top: 16px; color: var(--gold-ink); }
+.turn { margin: 8px 0 0; } .turn .who { margin: 0; }
+.line { display: block; width: 100%; margin: 0; padding: 3px 6px; min-height: 0; background: none; border: 0; border-radius: 6px; color: inherit; font-weight: 400; text-align: start; unicode-bidi: plaintext; }
+.line.now { background: var(--mine); } .line.unsure { text-decoration: underline dotted; } .line.action { font-weight: 700; }
+label.check { display: flex; gap: 8px; align-items: center; margin-top: 6px; } label.check input { width: 20px; height: 20px; }
+.facts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin-top: 2px; }
